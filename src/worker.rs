@@ -3,7 +3,7 @@ use super::*;
 use cache::Selection;
 use profile::Profile;
 use runner::{Paths, Runner};
-use scheduler::{CACHE, JOB, Job, REFRESH, RESULT};
+use scheduler::{CACHE, JOB, Job, REFRESH, RESULT, WINDOWS_ONLY};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
@@ -95,6 +95,13 @@ impl Pass<'_> {
                 .args(test_args(self.nextest, skip));
             match cmd.status()?.code() {
                 Some(0 | 2 | 3) => break,
+                Some(4)
+                    if before
+                        && fs::read_to_string(reports.join("log/baseline.log"))
+                            .is_ok_and(|l| windows_only(&l)) =>
+                {
+                    bail!(WINDOWS_ONLY)
+                }
                 Some(4) if !retried => retried = true,
                 Some(4) if before => {
                     let failures =

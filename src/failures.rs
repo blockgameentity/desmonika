@@ -56,3 +56,50 @@ fn failing_tests(log: &str) -> Vec<String> {
     }
     out
 }
+
+/// Whether a failed baseline build only targets Windows: x86 Windows calling
+/// conventions the host rejects (E0570), unresolved `winapi`/`std::os::windows`
+/// paths (winapi is empty off Windows), or a crate's own compile_error! saying so.
+fn windows_only(log: &str) -> bool {
+    log.lines().map(str::trim).any(|l| {
+        let lower = l.to_lowercase();
+        if l.starts_with("error[E0570]") {
+            ["\"stdcall\"", "\"fastcall\"", "\"thiscall\"", "\"vectorcall\""]
+                .iter()
+                .any(|abi| l.contains(abi))
+        } else if ["error[E0432]", "error[E0433]", "error[E0412]", "error[E0425]"]
+            .iter()
+            .any(|c| l.starts_with(c))
+        {
+            l.contains("winapi") || l.contains("os::windows") || l.contains("`windows` in `os`")
+        } else {
+            l.starts_with("error: ")
+                && !l.starts_with("error: could not compile")
+                && lower.contains("windows")
+                && (lower.contains("only") || lower.contains("not supported") || lower.contains("unsupported"))
+        }
+    })
+}
+
+#[cfg(test)]
+mod windows_tests {
+    use super::windows_only;
+    #[test]
+    fn detects_windows_only_builds() {
+        // blockgameentity/boyish's baseline on desu, 2026-12-16.
+        assert!(windows_only(
+            "   Compiling detour2 v0.9.0\nerror[E0570]: \"stdcall\" is not a supported ABI for the current target\n   --> src/macros.rs:181:56\nerror: could not compile `detour2` (lib) due to 30 previous errors"
+        ));
+        assert!(windows_only("error[E0432]: unresolved import `winapi::um`"));
+        assert!(windows_only("error[E0433]: failed to resolve: could not find `windows` in `os`"));
+        assert!(windows_only("error: This crate only supports Windows"));
+    }
+    #[test]
+    fn leaves_other_failures_alone() {
+        assert!(!windows_only("error: failed to run custom build command for `openssl-sys v0.9.110`"));
+        assert!(!windows_only("error: could not compile `windows_x86_64_gnu` (lib) due to 1 previous error"));
+        assert!(!windows_only("error[E0570]: \"x86-interrupt\" is not a supported ABI for the current target"));
+        assert!(!windows_only("error[E0432]: unresolved import `crate::platform`"));
+        assert!(!windows_only("test windows::only_paths ... FAILED"));
+    }
+}

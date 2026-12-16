@@ -2,6 +2,8 @@ use super::*;
 use app::Api;
 pub const DAY: f64 = 86400.;
 pub const REFRESH: f64 = 30. * DAY;
+/// The worker's error for a baseline that only builds for Windows.
+pub const WINDOWS_ONLY: &str = "windows-only";
 pub const JOB: &str = "/var/lib/desmonika/job.json";
 pub const RESULT: &str = "/var/lib/desmonika-worker/result.json";
 pub const CACHE: &str = "/var/lib/desmonika-worker/mutants.sqlite";
@@ -323,7 +325,14 @@ fn finish(db: &Db, repos: &HashSet<String>) -> Result<()> {
             )?;
         }
     }
-    let state = if ok { "tested" } else { "failed" };
+    let state = if ok {
+        "tested"
+    } else if res["error"] == WINDOWS_ONLY {
+        // Not retried daily like "failed"; see still_windows_only.
+        "unsupported"
+    } else {
+        "failed"
+    };
     tx.execute("UPDATE runs SET finished=?,status=?,missed=?,remaining=?,error=?,reused=?,examined=? WHERE id=?",params![now(),state,res["before"].as_i64(),res["after"].as_i64(),res["error"].as_str(),res["reused"].as_i64(),res["examined"].as_i64(),j.id])?;
     tx.execute(
         "UPDATE queue SET status=? WHERE repo=? AND sha=?",
@@ -333,6 +342,45 @@ fn finish(db: &Db, repos: &HashSet<String>) -> Result<()> {
     fs::remove_file(JOB)?;
     println!("{} {} {state}", j.repo, j.sha);
     Ok(())
+}
+/// Files that can change which targets a crate builds for.
+fn build_input(name: &str) -> bool {
+    matches!(
+        name.rsplit('/').next(),
+        Some("Cargo.toml" | "Cargo.lock" | "build.rs" | "rust-toolchain" | "rust-toolchain.toml")
+    ) || name.starts_with(".cargo/")
+        || name.contains("/.cargo/")
+}
+/// Whether `sha` should be skipped because the repository's last finished run
+/// found it Windows-only: for REFRESH after that run, unless the commits since
+/// touch a build input. `compare` fetches GitHub's comparison from that run's SHA.
+fn still_windows_only(
+    db: &Db,
+    repo: &str,
+    sha: &str,
+    compare: impl FnOnce(&str) -> Result<V>,
+) -> Result<bool> {
+    let last = db
+        .query_row(
+            "SELECT sha,status,finished FROM runs WHERE repo=? AND finished IS NOT NULL ORDER BY finished DESC LIMIT 1",
+            [repo],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)),
+        )
+        .optional()?;
+    let Some((last, status, finished)) = last else {
+        return Ok(false);
+    };
+    if status != "unsupported" || finished <= now() - REFRESH {
+        return Ok(false);
+    }
+    if last == sha {
+        return Ok(true);
+    }
+    let data = compare(&last)?;
+    let files = arr(&data["files"]);
+    Ok(data["status"] == "ahead"
+        && files.len() < 300
+        && !files.iter().any(|f| build_input(s(&f["filename"]))))
 }
 fn launch(db: &Db, repo: &str, sha: &str, branch: &str, status: &str) -> Result<bool> {
     let token = Api::repo(repo, false)?;
@@ -347,6 +395,11 @@ fn launch(db: &Db, repo: &str, sha: &str, branch: &str, status: &str) -> Result<
         )?;
         Ok(false)
     };
+    if still_windows_only(db, repo, sha, |last| {
+        gh.get(&format!("{base}/compare/{last}...{sha}"))
+    })? {
+        return skip("unsupported");
+    }
     let prior = db
         .query_row(
             "SELECT sha FROM runs WHERE repo=? AND status='tested' ORDER BY finished DESC LIMIT 1",
@@ -473,6 +526,56 @@ NOT EXISTS(SELECT 1 FROM queue q2 WHERE q2.repo=q.repo AND q2.sha!=q.sha),queued
             }
         }
     }
+    Ok(())
+}
+#[test]
+fn windows_only_skips() -> Result<()> {
+    let db = Db::open_in_memory()?;
+    init(&db)?;
+    let none = |_: &str| -> Result<V> { panic!("no comparison expected") };
+    assert!(!still_windows_only(&db, "x", "a", none)?);
+    db.execute(
+        "INSERT INTO runs(id,repo,sha,started,finished,scope,status) VALUES('1','x','a',?1,?1,'null','unsupported')",
+        [now()],
+    )?;
+    assert!(still_windows_only(&db, "x", "a", none)?);
+    let ahead = |files: &[&str]| {
+        let files: Vec<V> = files.iter().map(|f| json!({"filename": f})).collect();
+        move |last: &str| -> Result<V> {
+            assert_eq!(last, "a");
+            Ok(json!({"status": "ahead", "files": files}))
+        }
+    };
+    assert!(still_windows_only(
+        &db,
+        "x",
+        "b",
+        ahead(&["src/lib.rs", "README.md"])
+    )?);
+    for input in [
+        "Cargo.toml",
+        "crate/Cargo.lock",
+        "crate/build.rs",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+    ] {
+        assert!(
+            !still_windows_only(&db, "x", "b", ahead(&[input]))?,
+            "{input}"
+        );
+    }
+    assert!(!still_windows_only(&db, "x", "b", |_| Ok(
+        json!({"status": "diverged", "files": []})
+    ))?);
+    // Thirty days on, it gets another try.
+    db.execute("UPDATE runs SET finished=?", [now() - REFRESH - 1.])?;
+    assert!(!still_windows_only(&db, "x", "a", none)?);
+    // A later ordinary failure means the last word is no longer "Windows-only".
+    db.execute(
+        "INSERT INTO runs(id,repo,sha,started,finished,scope,status) VALUES('2','x','c',?1,?1,'null','failed')",
+        [now()],
+    )?;
+    assert!(!still_windows_only(&db, "x", "c", none)?);
     Ok(())
 }
 #[test]
