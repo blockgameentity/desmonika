@@ -285,17 +285,34 @@ fn claim(pool: &str, queue: &Path, claims: &Path) -> Result<Option<Claim>> {
     }
     Ok(None)
 }
+/// Deregisters the runner recorded in `path`, and any left in its `stale` directory. GitHub
+/// refuses (422) while it still thinks a runner is running a job, which a runner whose VM was
+/// killed mid-job stays until GitHub gives up on the job; such a record is kept in `stale` and
+/// retried on the next call instead of stopping the pool.
 fn clean(api: &Api, path: &Path) -> Result<()> {
+    let stale = path.with_extension("stale");
     if path.exists() {
-        let v = read(path)?;
+        let id = read(path)?["id"].as_u64().context("runner id")?;
+        fs::create_dir_all(&stale)?;
+        fs::rename(path, stale.join(format!("{id}.json")))?;
+    }
+    if !stale.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&stale)? {
+        let file = entry?.path();
+        let v = read(&file)?;
         let base = if v["target"].is_array() {
             target(s(&v["target"][0]), s(&v["target"][1]))?
         } else {
             target("repository", s(&v["repo"]))?
         };
         let id = v["id"].as_u64().context("runner id")?;
-        api.delete(&format!("{base}/actions/runners/{id}"))?;
-        fs::remove_file(path)?;
+        if api.try_delete(&format!("{base}/actions/runners/{id}"))? {
+            fs::remove_file(&file)?;
+        } else {
+            println!("Runner {id} is still busy on GitHub; deregistering it later");
+        }
     }
     Ok(())
 }

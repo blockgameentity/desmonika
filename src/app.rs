@@ -34,9 +34,12 @@ impl Api {
             .set("Accept", "application/vnd.github+json")
             .set("X-GitHub-Api-Version", "2022-11-28")
     }
-    pub fn delete(&self, path: &str) -> Result<()> {
+    /// `delete`, except that GitHub refusing with 422 (a runner it still considers busy with
+    /// a job) is `Ok(false)` rather than an error.
+    pub fn try_delete(&self, path: &str) -> Result<bool> {
         match self.request("DELETE", path).call() {
-            Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
+            Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(true),
+            Err(ureq::Error::Status(422, _)) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
