@@ -1,0 +1,25 @@
+[package]
+name = "desmonika"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+serde = {version="1",features=["derive"]}
+serde_json="1"
+rusqlite={version="0.37", features=["bundled"]}
+regex="1"
+sha2="0.10"
+hmac="0.12"
+hex="0.4"
+tempfile="3"
+tiny_http="0.12"
+ureq={version="2",features=["json","native-certs"]}
+jsonwebtoken="9"
+base64="0.22"
+chrono="0.4"
+uuid={version="1",features=["v4"]}
+urlencoding="2"
+tar="0.4"
+libc="0.2"
+glob="0.3"
