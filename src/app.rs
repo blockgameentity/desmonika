@@ -83,14 +83,21 @@ impl Api {
         let v = self.post(&format!("/app/installations/{id}/access_tokens"), body)?;
         Ok(v["token"].as_str().context("no installation token")?.into())
     }
+    pub fn patch(&self, path: &str, body: V) -> Result<V> {
+        Ok(self.request("PATCH", path).send_json(body)?.into_json()?)
+    }
     pub fn repo(repo: &str, write: bool) -> Result<String> {
-        let app = Self::app()?;
-        let id = num(&app.get(&format!("/repos/{repo}/installation"))?["id"]);
         let permissions = if write {
             json!({"contents":"write","pull_requests":"write"})
         } else {
             json!({"contents":"read"})
         };
+        Self::scoped(repo, permissions)
+    }
+    /// An installation token limited to one repository and the given permissions.
+    pub fn scoped(repo: &str, permissions: V) -> Result<String> {
+        let app = Self::app()?;
+        let id = num(&app.get(&format!("/repos/{repo}/installation"))?["id"]);
         app.install(id,json!({"repositories":[repo.split_once('/').context("repository")?.1],"permissions":permissions}))
     }
     pub fn each(

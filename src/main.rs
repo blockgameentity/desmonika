@@ -12,6 +12,7 @@ use std::{
 mod app;
 mod cache;
 mod demand;
+mod deploy;
 mod profile;
 mod runner;
 mod scheduler;
@@ -90,8 +91,10 @@ fn main() -> Result<()> {
         "history" => scheduler::history(&a),
         "worker" => worker::run(),
         "demand" => demand::run(&a),
+        "deploy" => deploy::run(&a),
+        "nix-tokens" => deploy::tokens(&a),
         _ => bail!(
-            "usage: desmonika <triage|webhook|schedule|history|worker|demand|runner|snapshots|tart>"
+            "usage: desmonika <triage|webhook|schedule|history|worker|demand|deploy|nix-tokens|runner|snapshots|tart>"
         ),
     }
 }
