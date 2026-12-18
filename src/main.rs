@@ -16,6 +16,7 @@ mod deploy;
 mod profile;
 mod runner;
 mod scheduler;
+mod seats;
 mod snapshot;
 mod triage;
 mod vm;

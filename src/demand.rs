@@ -1,4 +1,7 @@
 use super::*;
+/// The `jobs.json` key mapping each listed job id to its run's start time, which orders the
+/// host's admission queue (`seats`). Pool keys are `desu-ci-*`, so it cannot collide.
+pub const ORDER: &str = "_order";
 fn pages(path: &str) -> Result<Vec<V>> {
     let o = output(
         Command::new("timeout")
@@ -49,24 +52,33 @@ fn eligible(pool: &V, repo: &str, j: &V) -> bool {
         })
 }
 fn queued(repo: &str) -> Result<Vec<V>> {
-    let mut ids = HashSet::new();
+    // Run id -> when the run (or its latest re-run attempt) started: every job of one push
+    // shares it, so a project's whole fan-out queues as one batch (`seats`).
+    let mut runs = HashMap::new();
     let mut jobs = vec![];
     for status in ["queued", "in_progress"] {
         for page in pages(&format!(
             "repos/{repo}/actions/runs?status={status}&per_page=100"
         ))? {
             for run in arr(&page["workflow_runs"]) {
-                ids.insert(num(&run["id"]));
+                let started = run["run_started_at"]
+                    .as_str()
+                    .or(run["created_at"].as_str());
+                runs.insert(num(&run["id"]), started.unwrap_or("").to_owned());
             }
         }
     }
-    for id in ids {
+    for (id, started) in runs {
         for page in pages(&format!("repos/{repo}/actions/runs/{id}/jobs?per_page=100"))? {
             jobs.extend(
                 arr(&page["jobs"])
                     .iter()
                     .filter(|j| j["status"] == "queued")
-                    .cloned(),
+                    .map(|j| {
+                        let mut j = j.clone();
+                        j[ORDER] = json!(started);
+                        j
+                    }),
             )
         }
     }
@@ -133,6 +145,7 @@ pub fn run(args: &[String]) -> Result<()> {
         if changed || (report && done) {
             let mut out = json!({});
             let mut ids = HashSet::new();
+            let mut order = json!({});
             for pool in &pools {
                 let mut list = vec![];
                 for (repo, (t, jobs)) in &cache {
@@ -142,12 +155,14 @@ pub fn run(args: &[String]) -> Result<()> {
                                 let id = num(&j["id"]);
                                 ids.insert(id);
                                 list.push(id);
+                                order[id.to_string()] = j[ORDER].clone();
                             }
                         }
                     }
                 }
                 out[s(&pool["name"])] = json!(list);
             }
+            out[ORDER] = order;
             save(&file, &out)?;
             if done {
                 println!(

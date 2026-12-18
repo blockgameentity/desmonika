@@ -1,0 +1,118 @@
+//! Host-wide admission for on-demand VMs. Every pool is one VM, so a host with many pools
+//! would boot all of them when several projects queue at once and oversubscribe its CPUs.
+//! A runner that holds a job claim therefore also needs one seat per vCPU of its guest, out
+//! of a fixed budget, before it boots; and the oldest waiting run goes first, so two
+//! projects' fan-outs take turns at full width instead of sharing the host at half speed.
+//!
+//! Seats are `flock`s on `seats/<n>`: the kernel drops them when a runner dies, so a crash
+//! can never leak capacity. Waiters announce themselves in `waiting/<pool>` (refreshed every
+//! poll, ignored once stale); the decision itself is taken under one `admission` lock so two
+//! runners never split the free seats between them and both stay short.
+use super::*;
+use std::fs::{File, OpenOptions};
+/// A waiter that has not refreshed its ticket for this long is gone.
+const FRESH: f64 = 15.;
+/// The seats a running VM holds; dropping them frees the capacity.
+pub struct Seats(#[allow(dead_code)] Vec<File>);
+fn open(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?)
+}
+/// Orders waiters: the run that started first, then the lower job id. GitHub's timestamps are
+/// fixed-width UTC, so the string order is the time order.
+pub fn key(started: &str, job: u64) -> String {
+    format!("{started} {job:020}")
+}
+fn older_waiter(dir: &Path, me: &str, mine: &str) -> Result<bool> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_name().to_string_lossy() == me {
+            continue;
+        }
+        let age = now()
+            - e.metadata()?
+                .modified()?
+                .duration_since(UNIX_EPOCH)?
+                .as_secs_f64();
+        if age <= FRESH && fs::read_to_string(e.path())?.trim() < mine {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// Takes `cpus` of the `budget` seats under `root` for the waiter `me` whose job orders at
+/// `mine`, or returns `None` (with its ticket refreshed) when they do not fit yet or an older
+/// waiter is ahead of it.
+pub fn take(root: &Path, me: &str, mine: &str, cpus: u64, budget: u64) -> Result<Option<Seats>> {
+    ensure!(
+        cpus <= budget,
+        "a {cpus}-vCPU guest can never fit a {budget}-vCPU budget"
+    );
+    let (waiting, seats) = (root.join("waiting"), root.join("seats"));
+    fs::create_dir_all(&waiting)?;
+    fs::create_dir_all(&seats)?;
+    let ticket = waiting.join(me);
+    fs::write(&ticket, mine)?;
+    let gate = open(&root.join("admission"))?;
+    gate.lock()?;
+    if older_waiter(&waiting, me, mine)? {
+        return Ok(None);
+    }
+    let mut held = vec![];
+    for n in 0..budget {
+        let seat = open(&seats.join(n.to_string()))?;
+        if seat.try_lock().is_ok() {
+            held.push(seat);
+            if held.len() as u64 == cpus {
+                break;
+            }
+        }
+    }
+    if (held.len() as u64) < cpus {
+        return Ok(None);
+    }
+    // A held seat is rewritten so its mtime stays recent: the directory's tmpfiles age rule
+    // must never delete a locked seat and let a second runner lock a fresh file of that name.
+    for seat in &held {
+        seat.set_len(0)?;
+    }
+    let _ = fs::remove_file(&ticket);
+    Ok(Some(Seats(held)))
+}
+/// Withdraws `me` from the queue, so a runner that stops waiting does not hold others back.
+pub fn leave(root: &Path, me: &str) {
+    let _ = fs::remove_file(root.join("waiting").join(me));
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn budget() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let a = take(d.path(), "a", &key("2026-01-01T00:00:00Z", 1), 4, 6)?.unwrap();
+        assert!(take(d.path(), "b", &key("2026-01-01T00:00:00Z", 2), 4, 6)?.is_none());
+        drop(a);
+        assert!(take(d.path(), "b", &key("2026-01-01T00:00:00Z", 2), 4, 6)?.is_some());
+        assert!(take(d.path(), "c", "x", 7, 6).is_err());
+        Ok(())
+    }
+    #[test]
+    fn oldest_first() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let busy = take(d.path(), "busy", &key("2026-01-01T00:00:00Z", 1), 4, 8)?.unwrap();
+        // The older run cannot fit yet, so it waits with a ticket...
+        assert!(take(d.path(), "old", &key("2026-01-01T00:00:00Z", 2), 6, 8)?.is_none());
+        // ...and a newer run that would fit still queues behind it.
+        assert!(take(d.path(), "new", &key("2026-01-02T00:00:00Z", 3), 4, 8)?.is_none());
+        drop(busy);
+        assert!(take(d.path(), "old", &key("2026-01-01T00:00:00Z", 2), 6, 8)?.is_some());
+        // A waiter that left no longer blocks anyone.
+        leave(d.path(), "new");
+        assert!(take(d.path(), "late", &key("2026-01-03T00:00:00Z", 4), 2, 8)?.is_some());
+        Ok(())
+    }
+}

@@ -246,11 +246,24 @@ fn cold(c: &V, dir: &Path, jit: &str) -> Result<Guest> {
     }
     Guest::spawn(&mut command(c, dir, false, false)?)
 }
-struct Claim(File);
+/// A claimed job: while held, no other runner of the pool boots a VM for it. Dropping it
+/// marks the job served (a VM booted for it); `release` hands it back unserved.
+struct Claim {
+    file: Option<File>,
+    id: u64,
+    order: String,
+}
+impl Claim {
+    fn release(mut self) {
+        self.file = None;
+    }
+}
 impl Drop for Claim {
     fn drop(&mut self) {
-        let _ = self.0.set_len(0);
-        let _ = write!(self.0, "{}", now());
+        if let Some(f) = &mut self.file {
+            let _ = f.set_len(0);
+            let _ = write!(f, "{}", now());
+        }
     }
 }
 fn claim(pool: &str, queue: &Path, claims: &Path) -> Result<Option<Claim>> {
@@ -266,8 +279,15 @@ fn claim(pool: &str, queue: &Path, claims: &Path) -> Result<Option<Claim>> {
         return Ok(None);
     }
     let v: V = serde_json::from_reader(f)?;
+    let mut jobs = vec![];
     for id in arr(&v[pool]) {
         let n = id.as_u64().filter(|x| *x > 0).context("job id")?;
+        let started = v[demand::ORDER][n.to_string()].as_str().unwrap_or("");
+        jobs.push((seats::key(started, n), n));
+    }
+    // Oldest run first, the same order the host's seats are granted in.
+    jobs.sort();
+    for (order, n) in jobs {
         let mut handle = OpenOptions::new()
             .create(true)
             .append(true)
@@ -279,11 +299,40 @@ fn claim(pool: &str, queue: &Path, claims: &Path) -> Result<Option<Claim>> {
         let mut last = String::new();
         handle.read_to_string(&mut last)?;
         if last.is_empty() || last.trim().parse::<f64>()? < t {
-            println!("Claimed {n} for {pool}");
-            return Ok(Some(Claim(handle)));
+            return Ok(Some(Claim {
+                file: Some(handle),
+                id: n,
+                order,
+            }));
         }
     }
     Ok(None)
+}
+/// Waits for a job this pool can serve and, when the host sets a `cpuBudget`, for the seats
+/// its guest needs; both stay held for the VM's life.
+fn admitted(c: &V) -> Result<(Claim, Option<seats::Seats>)> {
+    let (pool, root) = (s(&c["name"]), Path::new("/run/ci-claims"));
+    let queue = Path::new("/run/ci-demand/jobs.json");
+    loop {
+        match claim(pool, queue, root)? {
+            None => seats::leave(root, pool),
+            Some(job) => {
+                let Some(budget) = c["cpuBudget"].as_u64() else {
+                    println!("Claimed {} for {pool}", job.id);
+                    return Ok((job, None));
+                };
+                let cpus = c["cpus"].as_u64().context("cpus")?;
+                match seats::take(root, pool, &job.order, cpus, budget)? {
+                    Some(held) => {
+                        println!("Claimed {} for {pool} ({cpus} of {budget} seats)", job.id);
+                        return Ok((job, Some(held)));
+                    }
+                    None => job.release(),
+                }
+            }
+        }
+        sleep(Duration::from_secs(3))
+    }
 }
 /// Deregisters the runner recorded in `path`, and any left in its `stale` directory. GitHub
 /// refuses (422) while it still thinks a runner is running a job, which a runner whose VM was
@@ -418,16 +467,7 @@ pub fn run(args: &[String], apple: bool) -> Result<()> {
         }
     }
     let _claim = if c["onDemand"] == true {
-        Some(loop {
-            if let Some(lock) = claim(
-                s(&c["name"]),
-                Path::new("/run/ci-demand/jobs.json"),
-                Path::new("/run/ci-claims"),
-            )? {
-                break lock;
-            }
-            sleep(Duration::from_secs(3))
-        })
+        Some(admitted(&c)?)
     } else {
         None
     };
