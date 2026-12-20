@@ -69,7 +69,7 @@ impl Guest {
         Ok(Self(
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::inherit())
                 .spawn()?,
         ))
     }
@@ -514,6 +514,7 @@ pub fn run(args: &[String], apple: bool) -> Result<()> {
         let start = Instant::now();
         if c["onDemand"] == true && ttl.as_secs() > 300 {
             if vm.wait(Duration::from_secs(300))? {
+                report(&mut vm, work.path());
                 return Ok(());
             }
             if api
@@ -525,14 +526,90 @@ pub fn run(args: &[String], apple: bool) -> Result<()> {
             }
         }
         vm.wait(ttl.saturating_sub(start.elapsed()))?;
+        report(&mut vm, work.path());
         Ok(())
     })();
     clean(&api, &journal)?;
     result
 }
+/// Where a guest's job script keeps its heartbeats on the job disk: past the payload's
+/// tar (which ends by 66 KiB), a ring of `HEARTBEATS` 4 KiB slots. The guest side is the
+/// job script in the host configuration (ci/macos/run.sh); a guest that writes none
+/// leaves the slots zero and nothing is printed.
+const HEARTBEAT_OFFSET: u64 = 512 << 10;
+const HEARTBEATS: u64 = 8;
+/// Says how a guest ended: QEMU's exit status and the guest's last heartbeats. Both go
+/// with the work directory otherwise, which left a guest that died mid-job unexplained.
+fn report(vm: &mut Guest, work: &Path) {
+    match vm.0.try_wait() {
+        Ok(Some(status)) => println!("Guest exited: {status}"),
+        _ => println!("Guest still running at its deadline"),
+    }
+    let Ok(payload) = File::open(work.join("resume").join("payload")) else {
+        return;
+    };
+    for text in heartbeats(&payload, 3) {
+        for line in text.lines() {
+            println!("Guest heartbeat: {line}");
+        }
+    }
+}
+/// The newest `keep` heartbeats on a job disk, oldest first.
+fn heartbeats(payload: &File, keep: usize) -> Vec<String> {
+    let mut beats = Vec::new();
+    for slot in 0..HEARTBEATS {
+        let mut buf = vec![0u8; 4096];
+        if std::os::unix::fs::FileExt::read_exact_at(
+            payload,
+            &mut buf,
+            HEARTBEAT_OFFSET + slot * 4096,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf)
+            .trim_end_matches('\0')
+            .trim()
+            .to_owned();
+        let seq = text
+            .strip_prefix("seq=")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse::<u64>().ok());
+        if let Some(seq) = seq {
+            beats.push((seq, text));
+        }
+    }
+    beats.sort();
+    let skip = beats.len().saturating_sub(keep);
+    beats.into_iter().skip(skip).map(|(_, text)| text).collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn heartbeats_are_read_newest_last_from_the_ring() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("payload");
+        let f = File::create(&path)?;
+        f.set_len(1 << 20)?;
+        // Ten beats into eight slots: the ring wrapped, so slots 0 and 1 hold 8 and 9.
+        for seq in 0..10u64 {
+            let slot = seq % HEARTBEATS;
+            // As `dd conv=sync` writes them: one block, padded with NULs.
+            let mut block = format!("seq={seq} t\nline\n").into_bytes();
+            block.resize(4096, 0);
+            f.write_all_at(&block, HEARTBEAT_OFFSET + slot * 4096)?;
+        }
+        let beats = heartbeats(&File::open(&path)?, 3);
+        assert_eq!(beats, ["seq=7 t\nline", "seq=8 t\nline", "seq=9 t\nline"]);
+        // A disk no guest wrote to has none.
+        let empty = dir.path().join("empty");
+        File::create(&empty)?.set_len(1 << 20)?;
+        assert!(heartbeats(&File::open(&empty)?, 3).is_empty());
+        Ok(())
+    }
     #[test]
     fn policies() {
         let c = json!({"organization":"o","runnerGroup":"g"});

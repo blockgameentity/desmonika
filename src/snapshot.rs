@@ -121,6 +121,28 @@ impl Monitor {
             }
         }
     }
+    /// Logs the guest's lifecycle events until QEMU closes the socket. QEMU says why a
+    /// guest stopped (`guest-shutdown`, `guest-reset`, `guest-panic`, a host signal) only
+    /// here, so without it a guest that dies mid-job leaves no trace of how.
+    fn watch(self) {
+        let mut reader = self.0;
+        let _ = reader.get_ref().set_read_timeout(None);
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                if let Ok(v) = serde_json::from_str::<V>(&line)
+                    && let Some(event) = v["event"].as_str()
+                    && matches!(
+                        event,
+                        "SHUTDOWN" | "RESET" | "POWERDOWN" | "GUEST_PANICKED" | "GUEST_CRASHLOADED"
+                    )
+                {
+                    println!("Guest event {event} {}", v["data"]);
+                }
+                line.clear();
+            }
+        });
+    }
 }
 fn start(c: &V, d: &Path, offline: bool, incoming: Option<&Path>) -> Result<Guest> {
     let mut cmd = vm::command(c, d, true, offline)?;
@@ -182,7 +204,7 @@ fn restore(c: &V, t: &Path, d: &Path, jit: &str, probe: bool) -> Result<Guest> {
             }
         }
     }
-    drop(q);
+    q.watch();
     wait(&mut guest, d, b"ACK", if probe { 100 } else { 35 })?;
     println!(
         "Restored {} in {:.2}s",
