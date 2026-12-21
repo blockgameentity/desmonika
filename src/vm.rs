@@ -322,7 +322,16 @@ fn admitted(c: &V) -> Result<(Claim, Option<seats::Seats>)> {
                     return Ok((job, None));
                 };
                 let cpus = c["cpus"].as_u64().context("cpus")?;
-                match seats::take(root, pool, &job.order, cpus, budget)? {
+                let memory = c["memoryBudgetMiB"]
+                    .as_u64()
+                    .map(|limit| {
+                        c["reservationMiB"]
+                            .as_u64()
+                            .context("reservationMiB")
+                            .map(|size| (size, limit))
+                    })
+                    .transpose()?;
+                match seats::take(root, pool, &job.order, cpus, budget, memory)? {
                     Some(held) => {
                         println!("Claimed {} for {pool} ({cpus} of {budget} seats)", job.id);
                         return Ok((job, Some(held)));

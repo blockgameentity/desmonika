@@ -47,7 +47,14 @@ fn older_waiter(dir: &Path, me: &str, mine: &str) -> Result<bool> {
 /// Takes `cpus` of the `budget` seats under `root` for the waiter `me` whose job orders at
 /// `mine`, or returns `None` (with its ticket refreshed) when they do not fit yet or an older
 /// waiter is ahead of it.
-pub fn take(root: &Path, me: &str, mine: &str, cpus: u64, budget: u64) -> Result<Option<Seats>> {
+pub fn take(
+    root: &Path,
+    me: &str,
+    mine: &str,
+    cpus: u64,
+    budget: u64,
+    memory: Option<(u64, u64)>,
+) -> Result<Option<Seats>> {
     ensure!(
         cpus <= budget,
         "a {cpus}-vCPU guest can never fit a {budget}-vCPU budget"
@@ -56,24 +63,41 @@ pub fn take(root: &Path, me: &str, mine: &str, cpus: u64, budget: u64) -> Result
     fs::create_dir_all(&waiting)?;
     fs::create_dir_all(&seats)?;
     let ticket = waiting.join(me);
-    fs::write(&ticket, mine)?;
+
     let gate = open(&root.join("admission"))?;
     gate.lock()?;
+    fs::write(&ticket, mine)?;
     if older_waiter(&waiting, me, mine)? {
         return Ok(None);
     }
+    // Acquire both resources under the same lock. Any partial allocation
+    // drops on return, including when memory is the limiting resource.
     let mut held = vec![];
-    for n in 0..budget {
-        let seat = open(&seats.join(n.to_string()))?;
-        if seat.try_lock().is_ok() {
-            held.push(seat);
-            if held.len() as u64 == cpus {
-                break;
+    let mut resources = vec![(seats, cpus, budget)];
+    if let Some((required, limit)) = memory {
+        // Round reservations up and the host limit down, in 256 MiB units.
+        resources.push((root.join("memory"), required.div_ceil(256), limit / 256));
+    }
+    for (dir, need, capacity) in resources {
+        ensure!(
+            need > 0 && need <= capacity,
+            "invalid admission request {need}/{capacity} for {}",
+            dir.display()
+        );
+        fs::create_dir_all(&dir)?;
+        let end = held.len() + need as usize;
+        for n in 0..capacity {
+            let seat = open(&dir.join(n.to_string()))?;
+            if seat.try_lock().is_ok() {
+                held.push(seat);
+                if held.len() == end {
+                    break;
+                }
             }
         }
-    }
-    if (held.len() as u64) < cpus {
-        return Ok(None);
+        if held.len() < end {
+            return Ok(None);
+        }
     }
     // A held seat is rewritten so its mtime stays recent: the directory's tmpfiles age rule
     // must never delete a locked seat and let a second runner lock a fresh file of that name.
@@ -93,26 +117,56 @@ mod tests {
     #[test]
     fn budget() -> Result<()> {
         let d = tempfile::tempdir()?;
-        let a = take(d.path(), "a", &key("2026-01-01T00:00:00Z", 1), 4, 6)?.unwrap();
-        assert!(take(d.path(), "b", &key("2026-01-01T00:00:00Z", 2), 4, 6)?.is_none());
+        let a = take(d.path(), "a", &key("2026-01-01T00:00:00Z", 1), 4, 6, None)?.unwrap();
+        assert!(take(d.path(), "b", &key("2026-01-01T00:00:00Z", 2), 4, 6, None)?.is_none());
         drop(a);
-        assert!(take(d.path(), "b", &key("2026-01-01T00:00:00Z", 2), 4, 6)?.is_some());
-        assert!(take(d.path(), "c", "x", 7, 6).is_err());
+        assert!(take(d.path(), "b", &key("2026-01-01T00:00:00Z", 2), 4, 6, None)?.is_some());
+        assert!(take(d.path(), "c", "x", 7, 6, None).is_err());
+        Ok(())
+    }
+    #[test]
+    fn memory_is_atomic_and_released() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let take_vm = |name, size| take(d.path(), name, "same", 4, 8, Some((size, 18500)));
+        let a = take_vm("a", 9216)?.unwrap();
+        assert!(take_vm("b", 9217)?.is_none());
+        let b = take_vm("b", 9216)?.unwrap();
+        drop((a, b));
+        assert!(take_vm("c", 18432)?.is_some());
+        assert!(take_vm("d", 18433).is_err());
         Ok(())
     }
     #[test]
     fn oldest_first() -> Result<()> {
         let d = tempfile::tempdir()?;
-        let busy = take(d.path(), "busy", &key("2026-01-01T00:00:00Z", 1), 4, 8)?.unwrap();
+        let busy = take(
+            d.path(),
+            "busy",
+            &key("2026-01-01T00:00:00Z", 1),
+            4,
+            8,
+            None,
+        )?
+        .unwrap();
         // The older run cannot fit yet, so it waits with a ticket...
-        assert!(take(d.path(), "old", &key("2026-01-01T00:00:00Z", 2), 6, 8)?.is_none());
+        assert!(take(d.path(), "old", &key("2026-01-01T00:00:00Z", 2), 6, 8, None)?.is_none());
         // ...and a newer run that would fit still queues behind it.
-        assert!(take(d.path(), "new", &key("2026-01-02T00:00:00Z", 3), 4, 8)?.is_none());
+        assert!(take(d.path(), "new", &key("2026-01-02T00:00:00Z", 3), 4, 8, None)?.is_none());
         drop(busy);
-        assert!(take(d.path(), "old", &key("2026-01-01T00:00:00Z", 2), 6, 8)?.is_some());
+        assert!(take(d.path(), "old", &key("2026-01-01T00:00:00Z", 2), 6, 8, None)?.is_some());
         // A waiter that left no longer blocks anyone.
         leave(d.path(), "new");
-        assert!(take(d.path(), "late", &key("2026-01-03T00:00:00Z", 4), 2, 8)?.is_some());
+        assert!(
+            take(
+                d.path(),
+                "late",
+                &key("2026-01-03T00:00:00Z", 4),
+                2,
+                8,
+                None
+            )?
+            .is_some()
+        );
         Ok(())
     }
 }
