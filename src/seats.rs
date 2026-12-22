@@ -1,8 +1,9 @@
 //! Host-wide admission for on-demand VMs. Every pool is one VM, so a host with many pools
 //! would boot all of them when several projects queue at once and oversubscribe its CPUs.
 //! A runner that holds a job claim therefore also needs one seat per vCPU of its guest, out
-//! of a fixed budget, before it boots; and the oldest waiting run goes first, so two
-//! projects' fan-outs take turns at full width instead of sharing the host at half speed.
+//! of a fixed budget, before it boots. The pool with the lowest `priority` goes first and the
+//! oldest waiting run within it, so two projects' fan-outs take turns at full width instead of
+//! sharing the host at half speed. A running VM is never stopped for a more urgent job.
 //!
 //! Seats are `flock`s on `seats/<n>`: the kernel drops them when a runner dies, so a crash
 //! can never leak capacity. Waiters announce themselves in `waiting/<pool>` (refreshed every
@@ -22,10 +23,13 @@ fn open(path: &Path) -> Result<File> {
         .write(true)
         .open(path)?)
 }
-/// Orders waiters: the run that started first, then the lower job id. GitHub's timestamps are
-/// fixed-width UTC, so the string order is the time order.
-pub fn key(started: &str, job: u64) -> String {
-    format!("{started} {job:020}")
+/// The priority of a pool that sets none: 0 is the most urgent, 9 the least.
+pub const DEFAULT_PRIORITY: u64 = 5;
+/// Orders waiters: the pool's priority, then the run that started first, then the lower job id.
+/// The priority is one digit and GitHub's timestamps are fixed-width UTC, so the string order
+/// is that order.
+pub fn key(priority: u64, started: &str, job: u64) -> String {
+    format!("{} {started} {job:020}", priority.min(9))
 }
 fn older_waiter(dir: &Path, me: &str, mine: &str) -> Result<bool> {
     for e in fs::read_dir(dir)? {
@@ -117,10 +121,10 @@ mod tests {
     #[test]
     fn budget() -> Result<()> {
         let d = tempfile::tempdir()?;
-        let a = take(d.path(), "a", &key("2026-01-01T00:00:00Z", 1), 4, 6, None)?.unwrap();
-        assert!(take(d.path(), "b", &key("2026-01-01T00:00:00Z", 2), 4, 6, None)?.is_none());
+        let a = take(d.path(), "a", &key(5, "2026-01-01T00:00:00Z", 1), 4, 6, None)?.unwrap();
+        assert!(take(d.path(), "b", &key(5, "2026-01-01T00:00:00Z", 2), 4, 6, None)?.is_none());
         drop(a);
-        assert!(take(d.path(), "b", &key("2026-01-01T00:00:00Z", 2), 4, 6, None)?.is_some());
+        assert!(take(d.path(), "b", &key(5, "2026-01-01T00:00:00Z", 2), 4, 6, None)?.is_some());
         assert!(take(d.path(), "c", "x", 7, 6, None).is_err());
         Ok(())
     }
@@ -137,30 +141,49 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn priority_before_age() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let (old, new) = (
+            key(5, "2026-01-01T00:00:00Z", 1),
+            key(0, "2026-01-02T00:00:00Z", 2),
+        );
+        let busy = take(d.path(), "busy", "0", 4, 4, None)?.unwrap();
+        assert!(take(d.path(), "old", &old, 4, 4, None)?.is_none());
+        assert!(take(d.path(), "urgent", &new, 4, 4, None)?.is_none());
+        drop(busy);
+        // The urgent pool passes the older run, which gets the seats after it.
+        assert!(take(d.path(), "old", &old, 4, 4, None)?.is_none());
+        let urgent = take(d.path(), "urgent", &new, 4, 4, None)?.unwrap();
+        assert!(take(d.path(), "old", &old, 4, 4, None)?.is_none());
+        drop(urgent);
+        assert!(take(d.path(), "old", &old, 4, 4, None)?.is_some());
+        Ok(())
+    }
+    #[test]
     fn oldest_first() -> Result<()> {
         let d = tempfile::tempdir()?;
         let busy = take(
             d.path(),
             "busy",
-            &key("2026-01-01T00:00:00Z", 1),
+            &key(5, "2026-01-01T00:00:00Z", 1),
             4,
             8,
             None,
         )?
         .unwrap();
         // The older run cannot fit yet, so it waits with a ticket...
-        assert!(take(d.path(), "old", &key("2026-01-01T00:00:00Z", 2), 6, 8, None)?.is_none());
+        assert!(take(d.path(), "old", &key(5, "2026-01-01T00:00:00Z", 2), 6, 8, None)?.is_none());
         // ...and a newer run that would fit still queues behind it.
-        assert!(take(d.path(), "new", &key("2026-01-02T00:00:00Z", 3), 4, 8, None)?.is_none());
+        assert!(take(d.path(), "new", &key(5, "2026-01-02T00:00:00Z", 3), 4, 8, None)?.is_none());
         drop(busy);
-        assert!(take(d.path(), "old", &key("2026-01-01T00:00:00Z", 2), 6, 8, None)?.is_some());
+        assert!(take(d.path(), "old", &key(5, "2026-01-01T00:00:00Z", 2), 6, 8, None)?.is_some());
         // A waiter that left no longer blocks anyone.
         leave(d.path(), "new");
         assert!(
             take(
                 d.path(),
                 "late",
-                &key("2026-01-03T00:00:00Z", 4),
+                &key(5, "2026-01-03T00:00:00Z", 4),
                 2,
                 8,
                 None

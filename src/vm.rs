@@ -266,7 +266,7 @@ impl Drop for Claim {
         }
     }
 }
-fn claim(pool: &str, queue: &Path, claims: &Path) -> Result<Option<Claim>> {
+fn claim(pool: &str, priority: u64, queue: &Path, claims: &Path) -> Result<Option<Claim>> {
     let Ok(f) = File::open(queue) else {
         return Ok(None);
     };
@@ -283,7 +283,7 @@ fn claim(pool: &str, queue: &Path, claims: &Path) -> Result<Option<Claim>> {
     for id in arr(&v[pool]) {
         let n = id.as_u64().filter(|x| *x > 0).context("job id")?;
         let started = v[demand::ORDER][n.to_string()].as_str().unwrap_or("");
-        jobs.push((seats::key(started, n), n));
+        jobs.push((seats::key(priority, started, n), n));
     }
     // Oldest run first, the same order the host's seats are granted in.
     jobs.sort();
@@ -313,8 +313,9 @@ fn claim(pool: &str, queue: &Path, claims: &Path) -> Result<Option<Claim>> {
 fn admitted(c: &V) -> Result<(Claim, Option<seats::Seats>)> {
     let (pool, root) = (s(&c["name"]), Path::new("/run/ci-claims"));
     let queue = Path::new("/run/ci-demand/jobs.json");
+    let priority = c["priority"].as_u64().unwrap_or(seats::DEFAULT_PRIORITY);
     loop {
-        match claim(pool, queue, root)? {
+        match claim(pool, priority, queue, root)? {
             None => seats::leave(root, pool),
             Some(job) => {
                 let Some(budget) = c["cpuBudget"].as_u64() else {
@@ -659,10 +660,10 @@ mod tests {
         let d = tempfile::tempdir()?;
         let q = d.path().join("jobs");
         save(&q, &json!({"pool":[123]}))?;
-        let lock = claim("pool", &q, d.path())?.unwrap();
-        assert!(claim("pool", &q, d.path())?.is_none());
+        let lock = claim("pool", 5, &q, d.path())?.unwrap();
+        assert!(claim("pool", 5, &q, d.path())?.is_none());
         drop(lock);
-        assert!(claim("pool", &q, d.path())?.is_none());
+        assert!(claim("pool", 5, &q, d.path())?.is_none());
         Ok(())
     }
 }
