@@ -121,10 +121,38 @@ mod tests {
     #[test]
     fn budget() -> Result<()> {
         let d = tempfile::tempdir()?;
-        let a = take(d.path(), "a", &key(5, "2026-01-01T00:00:00Z", 1), 4, 6, None)?.unwrap();
-        assert!(take(d.path(), "b", &key(5, "2026-01-01T00:00:00Z", 2), 4, 6, None)?.is_none());
+        let a = take(
+            d.path(),
+            "a",
+            &key(5, "2026-01-01T00:00:00Z", 1),
+            4,
+            6,
+            None,
+        )?
+        .unwrap();
+        assert!(
+            take(
+                d.path(),
+                "b",
+                &key(5, "2026-01-01T00:00:00Z", 2),
+                4,
+                6,
+                None
+            )?
+            .is_none()
+        );
         drop(a);
-        assert!(take(d.path(), "b", &key(5, "2026-01-01T00:00:00Z", 2), 4, 6, None)?.is_some());
+        assert!(
+            take(
+                d.path(),
+                "b",
+                &key(5, "2026-01-01T00:00:00Z", 2),
+                4,
+                6,
+                None
+            )?
+            .is_some()
+        );
         assert!(take(d.path(), "c", "x", 7, 6, None).is_err());
         Ok(())
     }
@@ -172,11 +200,41 @@ mod tests {
         )?
         .unwrap();
         // The older run cannot fit yet, so it waits with a ticket...
-        assert!(take(d.path(), "old", &key(5, "2026-01-01T00:00:00Z", 2), 6, 8, None)?.is_none());
+        assert!(
+            take(
+                d.path(),
+                "old",
+                &key(5, "2026-01-01T00:00:00Z", 2),
+                6,
+                8,
+                None
+            )?
+            .is_none()
+        );
         // ...and a newer run that would fit still queues behind it.
-        assert!(take(d.path(), "new", &key(5, "2026-01-02T00:00:00Z", 3), 4, 8, None)?.is_none());
+        assert!(
+            take(
+                d.path(),
+                "new",
+                &key(5, "2026-01-02T00:00:00Z", 3),
+                4,
+                8,
+                None
+            )?
+            .is_none()
+        );
         drop(busy);
-        assert!(take(d.path(), "old", &key(5, "2026-01-01T00:00:00Z", 2), 6, 8, None)?.is_some());
+        assert!(
+            take(
+                d.path(),
+                "old",
+                &key(5, "2026-01-01T00:00:00Z", 2),
+                6,
+                8,
+                None
+            )?
+            .is_some()
+        );
         // A waiter that left no longer blocks anyone.
         leave(d.path(), "new");
         assert!(

@@ -117,12 +117,21 @@ pub fn space(path: &Path, gib: i64) -> Result<()> {
     );
     Ok(())
 }
+/// The guests that take their job on a disk of its own, for want of an `fw_cfg` driver: the
+/// `macos` or `windows` part of the configuration, null for Linux.
+fn attached(c: &V) -> &V {
+    if c["windows"].is_null() {
+        &c["macos"]
+    } else {
+        &c["windows"]
+    }
+}
 pub fn overlay(c: &V, dir: &Path, base: &Path) -> Result<()> {
     let mut cmd = Command::new(s(&c["qemuImg"]));
     cmd.args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
         .arg(base)
         .arg(dir.join("disk.qcow2"));
-    if c["macos"].is_null() {
+    if attached(c).is_null() {
         cmd.arg(format!("{}G", c["diskGiB"]));
     }
     ensure!(cmd.status()?.success(), "overlay creation failed");
@@ -136,7 +145,7 @@ pub fn entry<W: Write>(tar: &mut tar::Builder<W>, name: &str, data: &[u8]) -> Re
     Ok(())
 }
 pub fn disk(c: &V, d: &Path, jit: &str, boot: bool) -> Result<()> {
-    let mac = &c["macos"];
+    let guest = attached(c);
     let mut tar = tar::Builder::new(File::create(d.join("job.tar"))?);
     let mut h = tar::Header::new_ustar();
     h.set_entry_type(tar::EntryType::Directory);
@@ -156,10 +165,14 @@ pub fn disk(c: &V, d: &Path, jit: &str, boot: bool) -> Result<()> {
     )?;
     entry(&mut tar, "desu-ci-job/jit", jit.as_bytes())?;
     for (name, path) in [
-        ("runner.tar.gz", s(&mac["runner"])),
+        ("runner.tar.gz", s(&guest["runner"])),
         (
-            "run.sh",
-            s(&mac[if boot { "resumeScript" } else { "jobScript" }]),
+            if c["windows"].is_null() {
+                "run.sh"
+            } else {
+                "run.ps1"
+            },
+            s(&guest[if boot { "resumeScript" } else { "jobScript" }]),
         ),
     ] {
         let mut file = File::open(path)?;
@@ -238,10 +251,12 @@ pub fn command(c: &V, dir: &Path, snapshot: bool, offline: bool) -> Result<Comma
 }
 fn cold(c: &V, dir: &Path, jit: &str) -> Result<Guest> {
     overlay(c, dir, Path::new(s(&c["image"])))?;
-    if c["macos"].is_null() {
+    if attached(c).is_null() {
         fs::write(dir.join("jit"), jit)?
     } else {
-        fs::write(dir.join("vars.fd"), fs::read(s(&c["macos"]["ovmfVars"]))?)?;
+        if let Some(vars) = c["macos"]["ovmfVars"].as_str() {
+            fs::write(dir.join("vars.fd"), fs::read(vars)?)?;
+        }
         disk(c, dir, jit, false)?
     }
     Guest::spawn(&mut command(c, dir, false, false)?)
@@ -654,6 +669,24 @@ mod tests {
             .is_err()
         );
         assert!(admit(&json!({"repository":"o/r","trust":"public"}),|_|Ok(json!({"approval_policy":"all_external_contributors","default_workflow_permissions":"read","can_approve_pull_request_reviews":false}))).is_ok())
+    }
+    #[test]
+    fn windows_job_disk() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let (runner, script) = (d.path().join("runner.zip"), d.path().join("job.ps1"));
+        fs::write(&runner, "zip")?;
+        fs::write(&script, "ps1")?;
+        let c = json!({"address":"10.203.9","windows":{"runner":runner,"jobScript":script}});
+        disk(&c, d.path(), "secret", false)?;
+        let mut names = Vec::new();
+        for e in tar::Archive::new(File::open(d.path().join("job.tar"))?).entries()? {
+            names.push(e?.path()?.to_string_lossy().into_owned());
+        }
+        assert_eq!(
+            names,
+            ["", "address", "jit", "runner.tar.gz", "run.ps1"].map(|n| format!("desu-ci-job/{n}"))
+        );
+        Ok(())
     }
     #[test]
     fn exclusive() -> Result<()> {
